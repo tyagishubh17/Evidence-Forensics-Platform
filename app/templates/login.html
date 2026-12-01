@@ -15,6 +15,7 @@
       <p class="text-secondary small mb-4">Authorized Digital Evidence & Case Management Access</p>
 
       <form method="post" action="{{ url_for('main.login') }}" class="text-start">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="mb-3">
           <label class="form-label small fw-semibold text-secondary">Investigator Email Address</label>
           <input type="email" name="email" class="form-control" placeholder="investigator@cybercell.gov" value="investigator@cybercell.gov" required>

@@ -4,6 +4,7 @@ import os
 from flask import Flask, flash, redirect, url_for
 
 from config import Config
+from app.csrf import init_csrf
 from app.db import init_db
 
 
@@ -21,6 +22,7 @@ def create_app(test_config=None):
     os.makedirs(os.path.dirname(app.config["DATABASE"]), exist_ok=True)
 
     init_db(app)
+    init_csrf(app)
 
     from app.routes import bp, format_file_size
     app.register_blueprint(bp)

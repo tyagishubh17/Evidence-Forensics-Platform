@@ -185,6 +185,35 @@ def test_tamper_test_detects_change_and_preserves_original(app, client):
     assert open(original_path, "rb").read() == PDF_CONTENT
 
 
+def latest_log(app):
+    with app.app_context():
+        from app.db import list_recent_activity
+        return dict(list_recent_activity(1)[0])
+
+
+def test_tamper_test_log_reports_actual_results(app, client):
+    record = upload_and_get_record(app, client, PDF_CONTENT, "statement.pdf")
+    client.post(f"/evidence/{record['evidence_id']}/tamper-test")
+
+    log = latest_log(app)
+    assert log["action"] == "TAMPER_DETECTED"
+    assert "modified copy = MISMATCH; original evidence = MATCH." in log["details"]
+    assert "WARNING" not in log["details"]
+
+
+def test_tamper_test_log_warns_when_original_was_altered(app, client):
+    record = upload_and_get_record(app, client, PDF_CONTENT, "statement.pdf")
+    original_path = os.path.join(app.config["UPLOAD_FOLDER"], record["stored_filename"])
+    with open(original_path, "ab") as f:
+        f.write(b"altered outside the platform")
+
+    client.post(f"/evidence/{record['evidence_id']}/tamper-test")
+
+    log = latest_log(app)
+    assert "original evidence = MISMATCH" in log["details"]
+    assert "WARNING: the original evidence no longer matches" in log["details"]
+
+
 def test_unknown_evidence_id_redirects_with_message(client):
     response = client.get("/evidence/999", follow_redirects=True)
     assert b"Evidence record #999 was not found" in response.data

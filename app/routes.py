@@ -18,9 +18,10 @@ from flask import (Blueprint, current_app, flash, redirect, render_template,
                    request, session, url_for, send_from_directory)
 
 from app.db import (
-    add_evidence, authenticate_user, create_case, delete_evidence, get_case, get_dashboard_stats,
+    add_evidence, authenticate_user, create_case, get_case, get_dashboard_stats,
     get_evidence, get_user_by_email, get_user_by_id, list_cases, list_recent_activity,
-    list_recent_evidence, list_users, log_activity, update_case_status
+    list_recent_evidence, list_users, log_activity, purge_evidence, update_case_status,
+    verify_audit_chain
 )
 from app.integrity import calculate_sha256, create_tampered_copy, verify_integrity
 
@@ -117,10 +118,15 @@ def evidence_path(record):
 
 
 def load_evidence_or_redirect(evidence_id):
-    """Return (record, None) or (None, redirect response) if not found."""
+    """Return (record, None) or (None, redirect response) if not found or purged."""
     record = get_evidence(evidence_id)
     if record is None:
         flash(f"Evidence record #{evidence_id} was not found.", "error")
+        return None, redirect(url_for("main.index"))
+    if record["purged_at"]:
+        flash(f"Evidence record #{evidence_id} ('{record['original_filename']}') was purged on "
+              f"{record['purged_at']} by {record['purged_by_name'] or 'an investigator'}. "
+              "Its history is kept in the Audit Log.", "error")
         return None, redirect(url_for("main.index"))
     return record, None
 
@@ -408,33 +414,41 @@ def preview_evidence_file(evidence_id):
 @bp.route("/evidence/<int:evidence_id>/delete", methods=["POST"])
 @login_required
 def delete_evidence_record(evidence_id):
-    """Purge evidence metadata from the database and remove stored file if present."""
+    """
+    Purge an evidence item: delete the stored file and hide the record from
+    the register. The record itself (with its recorded hash) and every audit
+    entry about it are kept, so the chain of custody stays complete.
+    """
     record, error_response = load_evidence_or_redirect(evidence_id)
     if error_response:
         return error_response
 
-    # Clean up physical file on disk if it still exists
+    # Remove the stored file from disk if it still exists.
     filepath = evidence_path(record)
-    if os.path.isfile(filepath):
+    if not os.path.isfile(filepath):
+        file_outcome = "Stored file was already missing."
+    else:
         try:
             os.remove(filepath)
-        except OSError:
-            pass
+            file_outcome = "Stored file deleted."
+        except OSError as error:
+            file_outcome = f"Stored file could NOT be deleted ({error.strerror})."
 
     user = get_current_user()
     user_name = user["name"] if user else "Investigator"
     user_id = user["user_id"] if user else 1
 
+    purge_evidence(evidence_id, purged_by=user_id)
     log_activity(
         user_id=user_id,
         user_name=user_name,
         action="EVIDENCE_PURGED",
-        details=f"Evidence #{evidence_id} ('{record['original_filename']}') was purged from register by {user_name}.",
+        details=(f"Evidence #{evidence_id} ('{record['original_filename']}', recorded SHA-256 "
+                 f"{record['sha256_hash']}) was purged from the register by {user_name}. "
+                 f"{file_outcome} Metadata and audit history are retained."),
         case_id=record["case_id"],
         evidence_id=evidence_id,
     )
-
-    delete_evidence(evidence_id)
     flash(f"Evidence record #{evidence_id} ('{record['original_filename']}') was successfully removed.", "success")
 
     if record["case_id"]:
@@ -506,11 +520,18 @@ def tamper_test(evidence_id):
     user_name = user["name"] if user else "Investigator"
     user_id = user["user_id"] if user else 1
 
+    copy_status = tamper_result["tampered_copy"]["status"]
+    original_status = tamper_result["original"]["status"]
+    details = (f"Controlled tamper demo on Evidence #{evidence_id}: "
+               f"modified copy = {copy_status}; original evidence = {original_status}.")
+    if original_status != "MATCH":
+        details += " WARNING: the original evidence no longer matches its recorded SHA-256 hash."
+
     log_activity(
         user_id=user_id,
         user_name=user_name,
-        action="TAMPER_DETECTED" if tamper_result["tampered_copy"]["status"] == "MISMATCH" else "TAMPER_TEST_RUN",
-        details=f"Controlled tamper demo on Evidence #{evidence_id}: Modified copy detected as MISMATCH; Original remains MATCH (untouched).",
+        action="TAMPER_DETECTED" if copy_status == "MISMATCH" else "TAMPER_TEST_RUN",
+        details=details,
         case_id=record["case_id"],
         evidence_id=evidence_id,
     )
@@ -537,4 +558,5 @@ def tamper_test(evidence_id):
 @login_required
 def activity_log():
     logs = list_recent_activity(limit=100)
-    return render_template("activity.html", logs=logs)
+    chain = verify_audit_chain()
+    return render_template("activity.html", logs=logs, chain=chain)

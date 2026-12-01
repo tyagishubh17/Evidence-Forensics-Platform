@@ -82,6 +82,7 @@
       </div>
 
       <form action="{{ url_for('main.upload_evidence') }}" method="post" enctype="multipart/form-data" id="upload-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <!-- Optional Case Assignment -->
         <div class="mb-3">
           <label class="form-label small fw-semibold text-secondary">Assign to Investigation Case</label>
@@ -292,7 +293,7 @@
               </span>
               <span class="audit-time">{{ log.timestamp }}</span>
             </div>
-            <div class="audit-details">{{ log.details }}</div>
+            <div class="audit-details text-break">{{ log.details }}</div>
           </li>
         {% else %}
           <li class="text-secondary small">No audit log entries recorded.</li>
@@ -307,6 +308,7 @@
   <div class="modal-dialog">
     <div class="modal-content border-0 shadow">
       <form action="{{ url_for('main.new_case') }}" method="post">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="modal-header bg-light">
           <h5 class="modal-title h6 fw-bold text-navy" id="newCaseModalLabel">Register New Investigation Case</h5>
           <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>

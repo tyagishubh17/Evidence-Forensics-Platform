@@ -5,10 +5,22 @@
 <div class="d-flex flex-column flex-md-row justify-content-between align-items-md-center gap-3 mb-4">
   <div>
     <h1 class="h3 fw-bold text-navy mb-1">Forensic Activity & Chain of Custody Log</h1>
-    <p class="text-secondary small mb-0">Immutable chronological record of evidence ingestion, verification runs, and officer actions.</p>
+    <p class="text-secondary small mb-0">Append-only, hash-chained record of evidence ingestion, verification runs, and officer actions.</p>
   </div>
   <a href="{{ url_for('main.index') }}" class="btn btn-outline-forensic btn-sm">← Back to Dashboard</a>
 </div>
+
+{% if chain.status == 'INTACT' %}
+  <div class="alert-custom alert-custom-success" id="audit-chain-status" role="status">
+    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
+    <span><strong>Audit chain INTACT:</strong> all {{ chain.entries_checked }} entries were re-hashed and every entry links to the one before it. No entry has been changed, removed or inserted.</span>
+  </div>
+{% else %}
+  <div class="alert-custom alert-custom-error" id="audit-chain-status" role="alert">
+    <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+    <span><strong>Audit chain BROKEN at entry #{{ chain.broken_log_id }}:</strong> {{ chain.reason }} The audit log can no longer be relied on from this entry onward.</span>
+  </div>
+{% endif %}
 
 <div class="card-panel">
   <div class="table-responsive">
@@ -21,11 +33,12 @@
           <th>Action Type</th>
           <th>Activity Details</th>
           <th>Case Link</th>
+          <th>Entry Hash</th>
         </tr>
       </thead>
       <tbody>
         {% for log in logs %}
-          <tr>
+          <tr{% if log.log_id == chain.broken_log_id %} class="table-danger"{% endif %}>
             <td class="font-monospace text-muted small">#{{ log.log_id }}</td>
             <td class="font-monospace small text-nowrap">{{ log.timestamp }}</td>
             <td class="fw-semibold text-navy small">{{ log.user_name }}</td>
@@ -40,7 +53,7 @@
                 <span class="badge bg-secondary font-monospace" style="font-size: 0.72rem;">{{ log.action }}</span>
               {% endif %}
             </td>
-            <td class="small text-secondary">{{ log.details }}</td>
+            <td class="small text-secondary text-break">{{ log.details }}</td>
             <td>
               {% if log.case_id %}
                 <a href="{{ url_for('main.case_detail', case_id=log.case_id) }}" class="badge bg-light text-dark border text-decoration-none">
@@ -50,10 +63,13 @@
                 <span class="text-muted small">-</span>
               {% endif %}
             </td>
+            <td>
+              <code class="small text-secondary font-monospace" title="SHA-256 of this entry, chained to the previous entry's hash: {{ log.entry_hash or 'missing' }}">{{ (log.entry_hash or 'missing')[:12] }}…</code>
+            </td>
           </tr>
         {% else %}
           <tr>
-            <td colspan="6" class="text-center py-4 text-secondary">No forensic activity logs recorded yet.</td>
+            <td colspan="7" class="text-center py-4 text-secondary">No forensic activity logs recorded yet.</td>
           </tr>
         {% endfor %}
       </tbody>
