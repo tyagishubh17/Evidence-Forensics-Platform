@@ -31,7 +31,7 @@ An **EPICS (Engineering Projects in Community Service)** academic project: a web
 │   └── test_copies/         Tamper-demo copies (runtime, git-ignored, separate from evidence)
 ├── docs/                    Review 1 documentation, diagrams, wireframes, test report
 ├── sample_evidence/         Synthetic sample files for demonstration (PDF, PNG, DOCX, TXT, invalid)
-├── tests/                   Automated pytest test suite (40 tests covering all routes, features, and cryptographic logic)
+├── tests/                   Automated pytest test suite (63 tests covering all routes, features, and cryptographic logic)
 ├── instance/                SQLite database (auto-created at runtime, git-ignored)
 ├── config.py                Settings (file limits, allowed extensions, session configuration)
 ├── run.py                   Application entry point
@@ -144,10 +144,12 @@ Run all automated unit and route tests using pytest:
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-**Result: 39 passed, 0 failed.**
+**Result: 63 passed, 0 failed.**
 - 10 Unit tests verifying SHA-256 calculation, NIST test vectors, and tamper detection isolation.
-- 17 Integration tests verifying upload validation, magic bytes, path-traversal prevention, and verification states.
-- 12 Feature tests verifying officer authentication, session protection, case management, DOC/DOCX ingestion, and audit logging.
+- 19 Integration tests verifying upload validation, magic bytes, path-traversal prevention, verification states, and tamper-test logging.
+- 13 Feature tests verifying officer authentication, session protection, case management, DOC/DOCX ingestion, and audit logging.
+- 12 Audit-chain tests verifying hash-chain linking, append-only protection, detection of edited and deleted log entries, database upgrade, and evidence purging.
+- 9 CSRF tests verifying that forged form submissions are rejected, valid ones are accepted, and every form carries a token.
 
 ---
 
