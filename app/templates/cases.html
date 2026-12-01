@@ -73,6 +73,7 @@
   <div class="modal-dialog">
     <div class="modal-content border-0 shadow">
       <form action="{{ url_for('main.new_case') }}" method="post">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <div class="modal-header bg-light">
           <h5 class="modal-title h6 fw-bold text-navy" id="newCaseModalLabel">Register New Investigation Case</h5>
           <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>

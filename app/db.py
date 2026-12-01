@@ -4,9 +4,17 @@ SQLite database schema and helper functions for the EPICS Digital Evidence Platf
 Tables:
     - users:         Investigator profiles, roles, and salted password hashes
     - cases:         Investigation cases with status, priority, and assigned investigator
-    - evidence:      Digital evidence records, SHA-256 hashes, metadata, and case linkage
-    - activity_logs: Forensic audit trail tracking every upload, verification, and tamper test
+    - evidence:      Digital evidence records, SHA-256 hashes, metadata, and case linkage.
+                     Purged evidence keeps its row (purged_at / purged_by are set) so the
+                     record of what was received, and its hash, is never lost.
+    - activity_logs: Forensic audit trail tracking every upload, verification, and tamper test.
+                     The table is append-only (SQLite triggers block UPDATE and DELETE) and
+                     hash-chained: every entry stores the SHA-256 of the entry before it, so
+                     changing, deleting or inserting a row in the middle is detected by
+                     verify_audit_chain().
 """
+import hashlib
+import json
 import sqlite3
 from datetime import datetime, timezone
 from flask import current_app, g
@@ -47,8 +55,11 @@ CREATE TABLE IF NOT EXISTS evidence (
     uploaded_at       TEXT    NOT NULL,
     uploaded_by       INTEGER,
     notes             TEXT,
+    purged_at         TEXT,
+    purged_by         INTEGER,
     FOREIGN KEY (case_id) REFERENCES cases(case_id),
-    FOREIGN KEY (uploaded_by) REFERENCES users(user_id)
+    FOREIGN KEY (uploaded_by) REFERENCES users(user_id),
+    FOREIGN KEY (purged_by) REFERENCES users(user_id)
 );
 
 CREATE TABLE IF NOT EXISTS activity_logs (
@@ -60,11 +71,36 @@ CREATE TABLE IF NOT EXISTS activity_logs (
     action      TEXT    NOT NULL,
     details     TEXT    NOT NULL,
     timestamp   TEXT    NOT NULL,
+    prev_hash   TEXT,
+    entry_hash  TEXT,
     FOREIGN KEY (user_id) REFERENCES users(user_id),
     FOREIGN KEY (case_id) REFERENCES cases(case_id),
     FOREIGN KEY (evidence_id) REFERENCES evidence(evidence_id)
 );
 """
+
+# Created after any schema migration, because sealing an older database's
+# audit rows needs to UPDATE them once.
+AUDIT_TRIGGERS = """
+CREATE TRIGGER IF NOT EXISTS activity_logs_no_update
+BEFORE UPDATE ON activity_logs
+BEGIN
+    SELECT RAISE(ABORT, 'activity_logs is append-only: audit entries cannot be changed');
+END;
+
+CREATE TRIGGER IF NOT EXISTS activity_logs_no_delete
+BEFORE DELETE ON activity_logs
+BEGIN
+    SELECT RAISE(ABORT, 'activity_logs is append-only: audit entries cannot be deleted');
+END;
+"""
+
+# prev_hash of the very first audit entry.
+GENESIS_HASH = "0" * 64
+
+# The audit columns covered by each entry's hash, in a fixed order.
+AUDIT_HASHED_FIELDS = ("user_id", "user_name", "case_id", "evidence_id",
+                       "action", "details", "timestamp")
 
 
 def get_db():
@@ -93,7 +129,44 @@ def init_db(app):
     with app.app_context():
         db = get_db()
         db.executescript(SCHEMA)
+        migrate_schema(db)
+        db.executescript(AUDIT_TRIGGERS)
         seed_default_data(db)
+
+
+def _column_names(db, table):
+    return {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+
+
+def migrate_schema(db):
+    """
+    Bring a database created by an older version of the app up to date.
+
+    CREATE TABLE IF NOT EXISTS does not add new columns to existing tables,
+    so they are added here. Audit entries written before hash chaining
+    existed are sealed into the chain once, at the moment the columns are
+    added; any change made to them before that point cannot be detected.
+    """
+    evidence_columns = _column_names(db, "evidence")
+    if "purged_at" not in evidence_columns:
+        db.execute("ALTER TABLE evidence ADD COLUMN purged_at TEXT")
+    if "purged_by" not in evidence_columns:
+        db.execute("ALTER TABLE evidence ADD COLUMN purged_by INTEGER REFERENCES users(user_id)")
+
+    log_columns = _column_names(db, "activity_logs")
+    if "entry_hash" not in log_columns:
+        if "prev_hash" not in log_columns:
+            db.execute("ALTER TABLE activity_logs ADD COLUMN prev_hash TEXT")
+        db.execute("ALTER TABLE activity_logs ADD COLUMN entry_hash TEXT")
+        prev_hash = GENESIS_HASH
+        for row in db.execute("SELECT * FROM activity_logs ORDER BY log_id ASC").fetchall():
+            entry_hash = compute_entry_hash(prev_hash, row)
+            db.execute(
+                "UPDATE activity_logs SET prev_hash = ?, entry_hash = ? WHERE log_id = ?",
+                (prev_hash, entry_hash, row["log_id"]),
+            )
+            prev_hash = entry_hash
+    db.commit()
 
 
 def seed_default_data(db):
@@ -219,7 +292,8 @@ def get_case(case_id):
     return get_db().execute(
         """
         SELECT c.*, u.name AS investigator_name, u.badge_number,
-               (SELECT COUNT(*) FROM evidence e WHERE e.case_id = c.case_id) AS evidence_count
+               (SELECT COUNT(*) FROM evidence e
+                WHERE e.case_id = c.case_id AND e.purged_at IS NULL) AS evidence_count
         FROM cases c
         LEFT JOIN users u ON c.created_by = u.user_id
         WHERE c.case_id = ?
@@ -232,7 +306,8 @@ def list_cases(status_filter=None):
     db = get_db()
     query = """
         SELECT c.*, u.name AS investigator_name,
-               (SELECT COUNT(*) FROM evidence e WHERE e.case_id = c.case_id) AS evidence_count
+               (SELECT COUNT(*) FROM evidence e
+                WHERE e.case_id = c.case_id AND e.purged_at IS NULL) AS evidence_count
         FROM cases c
         LEFT JOIN users u ON c.created_by = u.user_id
     """
@@ -302,7 +377,9 @@ def add_evidence(original_filename, stored_filename, file_type, mime_type,
         user_id=uploaded_by,
         user_name=user_name,
         action="EVIDENCE_UPLOADED",
-        details=f"Uploaded '{original_filename}' ({file_type}, {file_size} bytes){case_info}. Recorded SHA-256: {sha256_hash[:16]}…",
+        # The full hash is written into the hash-chained audit log, so the
+        # baseline cannot be silently replaced in the evidence table later.
+        details=f"Uploaded '{original_filename}' ({file_type}, {file_size} bytes){case_info}. Recorded SHA-256: {sha256_hash}",
         case_id=case_id,
         evidence_id=evidence_id,
     )
@@ -310,13 +387,15 @@ def add_evidence(original_filename, stored_filename, file_type, mime_type,
 
 
 def get_evidence(evidence_id):
-    """Return one evidence record with case and user metadata, or None."""
+    """Return one evidence record (purged or not) with case and user metadata, or None."""
     return get_db().execute(
         """
-        SELECT e.*, c.case_number, c.title AS case_title, u.name AS uploader_name, u.badge_number
+        SELECT e.*, c.case_number, c.title AS case_title, u.name AS uploader_name, u.badge_number,
+               p.name AS purged_by_name
         FROM evidence e
         LEFT JOIN cases c ON e.case_id = c.case_id
         LEFT JOIN users u ON e.uploaded_by = u.user_id
+        LEFT JOIN users p ON e.purged_by = p.user_id
         WHERE e.evidence_id = ?
         """,
         (evidence_id,),
@@ -324,7 +403,7 @@ def get_evidence(evidence_id):
 
 
 def list_recent_evidence(limit=10, case_id=None):
-    """Return the most recently uploaded evidence records."""
+    """Return the most recently uploaded evidence records that have not been purged."""
     db = get_db()
     if case_id:
         return db.execute(
@@ -332,7 +411,7 @@ def list_recent_evidence(limit=10, case_id=None):
             SELECT e.*, c.case_number, c.title AS case_title
             FROM evidence e
             LEFT JOIN cases c ON e.case_id = c.case_id
-            WHERE e.case_id = ?
+            WHERE e.case_id = ? AND e.purged_at IS NULL
             ORDER BY e.evidence_id DESC LIMIT ?
             """,
             (case_id, limit),
@@ -343,37 +422,119 @@ def list_recent_evidence(limit=10, case_id=None):
         SELECT e.*, c.case_number, c.title AS case_title
         FROM evidence e
         LEFT JOIN cases c ON e.case_id = c.case_id
+        WHERE e.purged_at IS NULL
         ORDER BY e.evidence_id DESC LIMIT ?
         """,
         (limit,),
     ).fetchall()
 
 
-def delete_evidence(evidence_id):
-    """Delete an evidence record from database and remove physical file if present."""
+def purge_evidence(evidence_id, purged_by=None):
+    """
+    Mark an evidence record as purged. The row is kept, together with its
+    recorded hash, and the audit entries that reference it are left untouched.
+    Deleting the stored file is the caller's job.
+
+    Returns True if the record was purged now, False if it does not exist or
+    was already purged.
+    """
     db = get_db()
-    evidence = get_evidence(evidence_id)
-    if evidence:
-        # Disassociate from activity logs so audit trail remains intact without FK violation
-        db.execute("UPDATE activity_logs SET evidence_id = NULL WHERE evidence_id = ?", (evidence_id,))
-        db.execute("DELETE FROM evidence WHERE evidence_id = ?", (evidence_id,))
-        db.commit()
-        return True
-    return False
+    cursor = db.execute(
+        "UPDATE evidence SET purged_at = ?, purged_by = ? "
+        "WHERE evidence_id = ? AND purged_at IS NULL",
+        (current_utc_time(), purged_by, evidence_id),
+    )
+    db.commit()
+    return cursor.rowcount == 1
 
 
 # --------------------------------------------------------- Forensic Audit Logs
 
+def compute_entry_hash(prev_hash, entry):
+    """
+    Return the SHA-256 that seals one audit entry to the entry before it.
+
+    `entry` is a mapping (a database row or a dict) holding AUDIT_HASHED_FIELDS.
+    The fields are serialised as a JSON list so the input is unambiguous.
+    """
+    payload = [prev_hash] + [entry[field] for field in AUDIT_HASHED_FIELDS]
+    encoded = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _int_or_none(value):
+    return None if value is None else int(value)
+
+
 def log_activity(user_id=None, user_name="Investigator", action="ACTION", details="", case_id=None, evidence_id=None):
-    """Record an audit trail event into the activity_logs table."""
+    """Append an audit trail event to the hash-chained activity_logs table."""
     db = get_db()
-    now = current_utc_time()
-    db.execute(
-        "INSERT INTO activity_logs (user_id, user_name, case_id, evidence_id, action, details, timestamp) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (user_id, user_name, case_id, evidence_id, action, details, now),
-    )
-    db.commit()
+    # Normalise types first, so the values hashed here are exactly the
+    # values SQLite stores and verify_audit_chain() later reads back.
+    entry = {
+        "user_id": _int_or_none(user_id),
+        "user_name": str(user_name),
+        "case_id": _int_or_none(case_id),
+        "evidence_id": _int_or_none(evidence_id),
+        "action": str(action),
+        "details": str(details),
+        "timestamp": current_utc_time(),
+    }
+
+    # Take the write lock before reading the previous hash, so two requests
+    # logging at the same moment cannot both chain onto the same entry.
+    started_transaction = not db.in_transaction
+    if started_transaction:
+        db.execute("BEGIN IMMEDIATE")
+    try:
+        last = db.execute(
+            "SELECT entry_hash FROM activity_logs ORDER BY log_id DESC LIMIT 1"
+        ).fetchone()
+        prev_hash = last["entry_hash"] if last else GENESIS_HASH
+        entry_hash = compute_entry_hash(prev_hash, entry)
+        db.execute(
+            "INSERT INTO activity_logs (user_id, user_name, case_id, evidence_id, action, details, "
+            "timestamp, prev_hash, entry_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            tuple(entry[field] for field in AUDIT_HASHED_FIELDS) + (prev_hash, entry_hash),
+        )
+        db.commit()
+    except Exception:
+        if started_transaction:
+            db.rollback()
+        raise
+
+
+def verify_audit_chain():
+    """
+    Walk the whole audit log in order and check every entry's hash links.
+
+    Returns a dictionary with:
+        status          -- "INTACT" or "BROKEN"
+        entries_checked -- number of entries checked before stopping
+        broken_log_id   -- log_id of the first bad entry (None if intact)
+        reason          -- what is wrong with that entry (None if intact)
+
+    Limitation: removing entries from the END of the log leaves a shorter
+    chain that is still valid, and someone with write access to the database
+    file could rebuild every hash. Detecting those needs the latest hash to be
+    recorded outside the database (for example, printed in a case report).
+    """
+    rows = get_db().execute("SELECT * FROM activity_logs ORDER BY log_id ASC").fetchall()
+    prev_hash = GENESIS_HASH
+    for checked, row in enumerate(rows):
+        if row["prev_hash"] != prev_hash:
+            reason = ("This entry no longer links to the entry before it. An earlier "
+                      "entry was changed, deleted or inserted.")
+        elif row["entry_hash"] != compute_entry_hash(prev_hash, row):
+            reason = "This entry's contents were changed after it was recorded."
+        else:
+            prev_hash = row["entry_hash"]
+            continue
+        return {"status": "BROKEN", "entries_checked": checked,
+                "broken_log_id": row["log_id"], "reason": reason}
+
+    return {"status": "INTACT", "entries_checked": len(rows),
+            "broken_log_id": None, "reason": None}
 
 
 def list_recent_activity(limit=15, case_id=None):
@@ -397,7 +558,9 @@ def get_dashboard_stats():
     db = get_db()
     case_count = db.execute("SELECT COUNT(*) AS cnt FROM cases").fetchone()["cnt"]
     open_cases = db.execute("SELECT COUNT(*) AS cnt FROM cases WHERE status = 'Open'").fetchone()["cnt"]
-    evidence_count = db.execute("SELECT COUNT(*) AS cnt FROM evidence").fetchone()["cnt"]
+    evidence_count = db.execute(
+        "SELECT COUNT(*) AS cnt FROM evidence WHERE purged_at IS NULL"
+    ).fetchone()["cnt"]
     verified_logs = db.execute(
         "SELECT COUNT(*) AS cnt FROM activity_logs WHERE action = 'INTEGRITY_VERIFIED'"
     ).fetchone()["cnt"]

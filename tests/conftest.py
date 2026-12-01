@@ -18,6 +18,8 @@ def app(tmp_path):
         "UPLOAD_FOLDER": str(tmp_path / "uploads"),
         "TEST_COPY_FOLDER": str(tmp_path / "test_copies"),
         "DATABASE": str(tmp_path / "test.db"),
+        # Most tests post forms directly. tests/test_csrf.py turns this back on.
+        "CSRF_ENABLED": False,
     })
 
 

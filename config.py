@@ -32,5 +32,9 @@ class Config:
     # Only these file types may be uploaded.
     ALLOWED_EXTENSIONS = {"pdf", "doc", "docx", "jpg", "jpeg", "png", "txt"}
 
+    # Reject form submissions that do not carry this session's CSRF token
+    # (see app/csrf.py). Only switch this off in tests.
+    CSRF_ENABLED = True
+
     # Planned for later reviews (not used by the Review 1 prototype):
     # GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
